@@ -1,0 +1,53 @@
+# NoteForge — local development stack
+#
+# Apple Silicon / macOS note:
+#   Docker cannot access the Metal GPU. Run Ollama natively on the host instead:
+#     1. Comment out the `ollama` service below.
+#     2. Set OLLAMA_HOST=http://host.docker.internal:11434 in the `api` service env.
+#   The API container will then forward requests to your host Ollama process.
+#
+# Linux (GPU passthrough via nvidia-container-toolkit):
+#   Uncomment the `deploy` block under the `ollama` service.
+
+services:
+  ollama:
+    image: ollama/ollama:latest
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama_data:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+    # --- GPU passthrough (Linux + nvidia-container-toolkit) ---
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: all
+    #           capabilities: [gpu]
+
+  api:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      - OLLAMA_HOST=http://ollama:11434
+    depends_on:
+      ollama:
+        condition: service_healthy
+    # Mount source for live reload during development.
+    volumes:
+      - ./noteforge:/app/noteforge:ro
+    command: >
+      uvicorn noteforge.app.main:app
+        --host 0.0.0.0
+        --port 8000
+        --reload
+
+volumes:
+  ollama_data:

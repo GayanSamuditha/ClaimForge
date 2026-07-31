@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  # -------------------------------------------------------------------------
+  # Unit tests — no external services required, runs on every push / PR.
+  # -------------------------------------------------------------------------
+  unit-tests:
+    name: Unit tests (schema · grounding · API)
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -e ".[dev]"
+
+      - name: pytest (unit tests only)
+        run: pytest -m "not integration" -v --tb=short
+
+  # -------------------------------------------------------------------------
+  # Smoke eval — requires Ollama. Runs on pushes to main only to avoid
+  # pulling a ~1 GB model on every PR branch.
+  # -------------------------------------------------------------------------
+  smoke-eval:
+    name: Smoke eval (5 notes · llama3.2:1b)
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -e ".[dev]"
+
+      - name: Install Ollama
+        run: curl -fsSL https://ollama.com/install.sh | sh
+
+      - name: Start Ollama server
+        run: ollama serve &
+
+      - name: Wait for Ollama to be ready
+        run: |
+          for i in $(seq 1 20); do
+            ollama list && break || sleep 3
+          done
+
+      - name: Pull tiny model
+        run: ollama pull llama3.2:1b
+
+      - name: Smoke eval (5 fixture notes)
+        run: pytest tests/test_smoke_eval.py -m integration -v --tb=short
+        env:
+          OLLAMA_HOST: http://localhost:11434

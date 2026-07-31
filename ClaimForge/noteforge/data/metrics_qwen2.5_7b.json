@@ -1,0 +1,13 @@
+{
+  "n_notes": 3,
+  "recall": 0.25,
+  "precision": 0.194,
+  "f1": 0.219,
+  "schema_valid_pct": 1.0,
+  "hallucination_rate": 0.0,
+  "grounding_accuracy": 0.972,
+  "p50_latency_s": 6.27,
+  "p99_latency_s": 9.184,
+  "mean_toks_per_s": 48.8,
+  "model": "qwen2.5:7b"
+}

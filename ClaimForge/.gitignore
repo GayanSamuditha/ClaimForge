@@ -1,0 +1,11 @@
+.venv/
+.idea/
+synthea_1m_fhir_1_8/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+dist/
+*.egg-info/
+noteforge/data/eval_set.jsonl
+noteforge/data/*.jsonl

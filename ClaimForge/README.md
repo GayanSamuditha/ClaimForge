@@ -1,0 +1,154 @@
+# NoteForge
+
+**Clinical note → audit-defensible ICD-10 codes. Fully local, zero PHI egress.**
+
+Feed in a free-text clinical note (progress note / discharge summary). Get back
+ICD-10-CM codes, each with a confidence score, an exact evidence span from the
+note that justifies it (MEAT criteria), and flags for weak or missing support.
+Every model that runs the pipeline is scored against synthetic ground truth on
+a public leaderboard.
+
+## Why
+
+Human coding costs $25–40/chart. Miscoding drives denials and, on the HCC side,
+RADV audit clawbacks. Grounding every code in an exact source-text span makes
+the output auditable — a human reviewer can check each code against the
+sentence that justified it in seconds instead of re-reading the whole note.
+
+## How it works
+
+```
+note ──▶ Ollama (schema-constrained decoding) ──▶ grounding + MEAT guard ──▶ CodedFinding[]
+                                                          │
+                       eval harness (Synthea ground truth) ──▶ per-model leaderboard
+```
+
+1. **Extraction** (`noteforge/extraction/`) — the note is sent to a local
+   Ollama model with a JSON-schema `format` constraint, so output is
+   schema-valid by construction. `postprocess.py` then coerces the raw
+   response into `CodedFinding` objects.
+2. **Grounding guard** (`extraction/grounding.py`) — every `evidence_span` is
+   fuzzy-matched back against the source note (`difflib.SequenceMatcher`,
+   sliding window). Below a 0.9 similarity threshold, the finding is flagged
+   `weak_support` rather than dropped.
+3. **MEAT heuristic** (`extraction/grounding.py`) — the evidence span is
+   checked for a monitor/evaluate/assess/treat-style keyword. No signal →
+   flagged `no_meat_evidence` (documented, but not clearly codeable).
+4. **Eval harness** (`noteforge/evals/`, `noteforge/evalgen/`) — Synthea FHIR
+   bundles are narrativized into synthetic notes with known ground-truth
+   codes (no manual labeling needed), then `run_eval.py` scores a model's
+   extractions against that truth and writes a leaderboard row.
+
+## Output schema
+
+```python
+class CodedFinding(BaseModel):
+    icd10: str            # e.g. "E11.9"
+    hcc: int | None        # CMS-HCC v28 category — not yet populated, see Limitations
+    confidence: float      # 0.0–1.0
+    evidence_span: str     # exact/near-exact source sentence
+    flags: list[CodeFlag]  # "no_meat_evidence" | "weak_support"
+```
+
+## Status
+
+| Piece | State |
+|---|---|
+| Extraction pipeline (`extraction/postprocess.py`, `extract()`) | Working — used by the eval harness |
+| FastAPI service | Skeleton only — `GET /health` is the sole route; `POST /extract` is not wired up yet |
+| Eval harness + leaderboard | Working, run manually via `run_eval.py` |
+| `data/eval_set.jsonl` | 3 notes checked in for local dev/testing — not the full 200-patient set from the build plan |
+| HCC mapping | Not implemented (see Limitations) |
+
+Today, extraction is invoked directly through Python
+(`noteforge.extraction.postprocess.extract`) or via the eval harness — not
+yet over HTTP.
+
+## Stack
+
+- **Serving:** [Ollama](https://ollama.com), on-device (Metal-accelerated on Apple Silicon)
+- **Constrained output:** Ollama's `format` param (JSON-schema decoding)
+- **API:** FastAPI + Pydantic v2
+- **Eval data:** Synthea synthetic FHIR bundles → narrativized notes with free ground-truth codes
+- **Ops:** Docker Compose, pytest, GitHub Actions CI (unit tests + smoke eval)
+
+## Getting started
+
+Requires Python 3.11+ and [Ollama](https://ollama.com) installed locally.
+
+```bash
+# install
+pip install -e ".[dev]"
+
+# pull a model
+ollama pull qwen2.5:7b
+
+# run the API (GET /health only, for now)
+uvicorn noteforge.app.main:app --reload
+
+# run tests (unit only — skips anything needing a live Ollama instance)
+pytest -m "not integration"
+
+# run the eval harness against a model
+python -m noteforge.evals.run_eval --model qwen2.5:7b --n 3
+```
+
+Or via Docker Compose (see `docker-compose.yml` for the Apple Silicon /
+Metal caveat — Docker can't reach the host GPU, so run Ollama natively and
+point the container at it):
+
+```bash
+docker compose up
+```
+
+## Model leaderboard
+
+<!-- LEADERBOARD:START -->
+| Model | Recall | Precision | F1 | Schema Valid | Halluc Rate | Grounding | p50 lat | p99 lat | tok/s |
+|---|---|---|---|---|---|---|---|---|---|
+| qwen2.5:7b | 25.0% | 19.4% | 21.9% | 100.0% | 0.0% | 97.2% | 6.27s | 9.18s | 49 |
+| llama3.2:3b | 8.3% | 11.1% | 9.5% | 66.7% | 0.0% | 99.8% | 5.91s | 8.12s | 91 |
+<!-- LEADERBOARD:END -->
+
+> Evaluated on **3** synthetic Synthea notes (`noteforge/data/eval_set.jsonl`) — a
+> dev-scale sample, not the 200-note set planned for a full run. Recall/precision
+> are at ICD-10 3-character category level. Grounding is the mean fuzzy-substring
+> score of evidence spans. Numbers will move once run against the full eval set.
+
+## Limitations
+
+**Synthetic data only.** Eval notes are generated by an LLM from Synthea FHIR
+bundles, not real clinical records. Recall/precision here describe performance
+on synthetic notes and don't extrapolate to production coding accuracy.
+
+**Small eval sample.** The checked-in `eval_set.jsonl` has 3 notes. The
+leaderboard numbers above are directional, not statistically meaningful —
+treat them as a smoke test of the pipeline, not a benchmark.
+
+**Approximate SNOMED→ICD-10 crosswalk.** Synthea emits SNOMED codes; ICD-10
+ground truth comes from a hand-curated ~50-code crosswalk. Conditions outside
+that set have no ground truth, so recall is understated for rarer conditions.
+
+**MEAT-inspired heuristic, not compliance.** `no_meat_evidence` is a keyword
+check (monitor/evaluate/assess/treat) over the evidence span — a proxy, not a
+certified MEAT compliance check. It is not a substitute for human audit.
+
+**HCC mapping not implemented.** `CodedFinding.hcc` is always `null` today.
+CMS-HCC v28 mapping is scaffolded in the schema but not wired to extraction.
+
+**No HTTP extraction endpoint yet.** `POST /extract` doesn't exist; the FastAPI
+app currently only serves `GET /health`. Extraction is invoked directly from
+Python or through the eval harness.
+
+**No PHI handling beyond local inference.** Zero-egress is enforced only by
+running Ollama on-device. The API has no authentication, rate limiting, or
+audit log — don't expose it on a network without adding those controls.
+
+**CPU inference is slow.** Without Apple Metal or a CUDA GPU, expect
+3–15s/note. The p50/p99 figures above are Metal-accelerated and won't
+reproduce on CPU-only runners (including most CI runners).
+
+## Production path
+
+Swap Ollama for vLLM on GPU — both speak an OpenAI-compatible interface, so
+the extraction and eval code shouldn't need to change.
